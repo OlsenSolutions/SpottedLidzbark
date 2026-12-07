@@ -1,35 +1,39 @@
-import os
+import hashlib
+import hmac
 import json
+import os
 from datetime import datetime, timedelta
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
-from typing import Optional, Literal
 
 import httpx
 import redis.asyncio as redis
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 
-app = FastAPI()
+app = FastAPI(title="Spotted Lidzbark Warmiński Bot")
 
 # === ZMIENNE ŚRODOWISKOWE ===
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN")
 PAGE_ID = os.getenv("PAGE_ID")
+APP_SECRET = os.getenv("APP_SECRET")  # Opcjonalnie: Klucz tajny aplikacji z Meta Basic Settings
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
+GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 CONTACT_EMAIL = "spotted.lidzbarkw@gmail.com"
-SESSION_TTL_SECONDS = 7200  # 2 godziny - po tym czasie niedokończony szkic wygasa
+SESSION_TTL_SECONDS = 7200  # 2 godziny — po tym czasie niedokończony szkic wygasa
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 rdb = redis.from_url(REDIS_URL, decode_responses=True)
 
 
-# === MODEL ODPOWIEDZI Z GEMINI ===
+# === MODEL DECYZJI GEMINI ===
 class BotDecision(BaseModel):
     action: Literal["ask_time", "publish_now", "schedule", "reject_ad", "reject_violation", "chat"] = Field(
         description=(
@@ -46,11 +50,11 @@ class BotDecision(BaseModel):
     )
     clean_post_text: Optional[str] = Field(
         default=None,
-        description="Pełna, połączona treść całego posta ze wszystkich dotychczasowych wiadomości z bieżącej sesji (bez zwrotów typu 'hej wrzucisz to')."
+        description="Pełna, połączona treść całego posta ze wszystkich dotychczasowych wiadomości z bieżącej sesji (bez zwrotów typu 'hej wrzucisz to').",
     )
     scheduled_iso: Optional[str] = Field(
         default=None,
-        description="Jeśli action='schedule', dokładny czas publikacji w ISO 8601 w strefie Europe/Warsaw."
+        description="Jeśli action='schedule', dokładny czas publikacji w ISO 8601 w strefie Europe/Warsaw.",
     )
 
 
@@ -68,13 +72,29 @@ Zasady działania:
 
 
 # === FUNKCJE POMOCNICZE FACEBOOK API ===
-async def send_fb_message(recipient_id: str, text: str):
+def verify_fb_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
+    """Weryfikuje podpis X-Hub-Signature-256 przesyłany przez serwery Meta."""
+    if not APP_SECRET:
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    expected_sig = hmac.new(
+        APP_SECRET.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(f"sha256={expected_sig}", signature_header)
+
+
+async def send_fb_message(recipient_id: str, text: str) -> None:
     async with httpx.AsyncClient(timeout=15.0) as client:
-        await client.post(
-            f"https://graph.facebook.com/v21.0/me/messages",
+        resp = await client.post(
+            f"{GRAPH_API_BASE}/me/messages",
             params={"access_token": PAGE_ACCESS_TOKEN},
             json={"recipient": {"id": recipient_id}, "message": {"text": text}},
         )
+        if resp.status_code >= 400:
+            print("FB SEND MESSAGE ERROR:", resp.status_code, resp.text)
 
 
 async def publish_to_facebook(
@@ -95,13 +115,11 @@ async def publish_to_facebook(
         schedule_params["scheduled_publish_time"] = int(scheduled_dt.timestamp())
 
     async with httpx.AsyncClient(timeout=25.0) as client:
-        # Brak zdjęć -> zwykły post na /me/feed
         if not image_urls:
             payload = {"access_token": PAGE_ACCESS_TOKEN, "message": final_message, **schedule_params}
-            resp = await client.post("https://graph.facebook.com/v21.0/me/feed", data=payload)
+            resp = await client.post(f"{GRAPH_API_BASE}/me/feed", data=payload)
             return resp.json()
 
-        # Jedno zdjęcie -> bezpośrednio na /me/photos
         if len(image_urls) == 1:
             payload = {
                 "access_token": PAGE_ACCESS_TOKEN,
@@ -109,14 +127,13 @@ async def publish_to_facebook(
                 "caption": final_message,
                 **schedule_params,
             }
-            resp = await client.post("https://graph.facebook.com/v21.0/me/photos", data=payload)
+            resp = await client.post(f"{GRAPH_API_BASE}/me/photos", data=payload)
             return resp.json()
 
-        # Wiele zdjęć -> wrzucamy każde jako nieopublikowane i spinamy w /me/feed
         attached_media = []
         for url in image_urls:
             up = await client.post(
-                "https://graph.facebook.com/v21.0/me/photos",
+                f"{GRAPH_API_BASE}/me/photos",
                 data={"access_token": PAGE_ACCESS_TOKEN, "url": url, "published": "false"},
             )
             up_json = up.json()
@@ -129,7 +146,7 @@ async def publish_to_facebook(
             "attached_media": json.dumps(attached_media),
             **schedule_params,
         }
-        resp = await client.post("https://graph.facebook.com/v21.0/me/feed", data=payload)
+        resp = await client.post(f"{GRAPH_API_BASE}/me/feed", data=payload)
         return resp.json()
 
 
@@ -140,23 +157,24 @@ async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
             if r.status_code == 200:
                 mime = r.headers.get("content-type", "image/jpeg").split(";")[0]
                 return r.content, mime
-    except Exception:
-        pass
+    except Exception as exc:
+        print("IMAGE DOWNLOAD ERROR:", exc)
     return None
 
 
 # === LOGIKA ROZMOWY Z GEMINI + REDIS ===
-async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[str]):
+async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[str]) -> None:
     state_key = f"spotted:user:{user_id}"
+
     if user_text.strip().lower() == "/resetcounterhack":
         await rdb.delete(state_key)
         await rdb.delete("spotted:post_counter")
         await send_fb_message(user_id, "Pamięć sesji i licznik postów zostały wyzerowane.")
         return
+
     raw_state = await rdb.get(state_key)
     state = json.loads(raw_state) if raw_state else {"history": [], "draft_text": "", "draft_images": []}
 
-    # Dopisujemy nowe zdjęcia z tej wiadomości do bieżącego szkicu
     for img_url in new_image_urls:
         if img_url not in state["draft_images"]:
             state["draft_images"].append(img_url)
@@ -182,23 +200,26 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
             img_bytes, mime_type = img_data
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
-    response = ai_client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=build_system_prompt(now_warsaw),
-            response_mime_type="application/json",
-            response_schema=BotDecision,
-            temperature=0.1,
-        ),
-    )
-
-    decision = BotDecision.model_validate_json(response.text)
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=build_system_prompt(now_warsaw),
+                response_mime_type="application/json",
+                response_schema=BotDecision,
+                temperature=0.1,
+            ),
+        )
+        decision = BotDecision.model_validate_json(response.text)
+    except Exception as exc:
+        print("GEMINI API ERROR:", exc)
+        await send_fb_message(user_id, "Chwilowy problem z analizą wiadomości. Spróbuj wysłać ją ponownie za chwilę.")
+        return
 
     if decision.clean_post_text:
         state["draft_text"] = decision.clean_post_text
 
-    # Wykonanie akcji
     if decision.action == "publish_now":
         final_text = state["draft_text"].strip()
         if not final_text and not state["draft_images"]:
@@ -208,7 +229,7 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         fb_res = await publish_to_facebook(final_text, image_urls=state["draft_images"])
         if "id" in fb_res or "post_id" in fb_res:
             await send_fb_message(user_id, decision.reply_text)
-            await rdb.delete(state_key)  # Natychmiastowy reset po publikacji!
+            await rdb.delete(state_key)
         else:
             await send_fb_message(user_id, "Wystąpił błąd techniczny przy publikacji na FB. Spróbuj ponownie za chwilę.")
             print("FB API ERROR:", fb_res)
@@ -231,12 +252,12 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
             )
             if "id" in fb_res or "post_id" in fb_res:
                 await send_fb_message(user_id, decision.reply_text)
-                await rdb.delete(state_key)  # Natychmiastowy reset po zaplanowaniu!
+                await rdb.delete(state_key)
             else:
                 await send_fb_message(user_id, "Nie udało się zaplanować posta (termin musi być min. 10 min w przód).")
                 print("FB SCHEDULE ERROR:", fb_res)
-        except Exception as e:
-            print("DATETIME PARSE ERROR:", e)
+        except Exception as exc:
+            print("DATETIME PARSE ERROR:", exc)
             await send_fb_message(user_id, "Nie zrozumiałem dokładnej godziny. Podaj proszę jeszcze raz (np. 'jutro o 18:00').")
 
     elif decision.action in ("reject_ad", "reject_violation"):
@@ -244,7 +265,6 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         await rdb.delete(state_key)
 
     else:
-        # ask_time lub chat -> zapisujemy stan z czasem wygaśnięcia 2h
         state["history"].append({"role": "Użytkownik", "text": current_input})
         state["history"].append({"role": "Moderator", "text": decision.reply_text})
         await rdb.set(state_key, json.dumps(state), ex=SESSION_TTL_SECONDS)
@@ -252,6 +272,30 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
 
 
 # === ENDPOINTY FASTAPI ===
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+async def privacy_policy():
+    return """<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>Polityka prywatności — Spotted Lidzbark Warmiński</title>
+  <style>body{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;}</style>
+</head>
+<body>
+  <h1>Polityka prywatności — Spotted Lidzbark Warmiński i okolice</h1>
+  <p>Wiadomości oraz zdjęcia przesyłane na Messengerze do strony <strong>Spotted Lidzbark Warmiński i okolice</strong> są przetwarzane automatycznie wyłącznie w celu moderacji oraz publikacji anonimowych zgłoszeń na tablicy fanpage'a.</p>
+  <h2>Przechowywanie i usuwanie danych użytkowników</h2>
+  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji posta), po czym jest automatycznie i trwale usuwana. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
+  <p>W celu wcześniejszego usunięcia danych lub w innych sprawach związanych z prywatnością skontaktuj się z administratorem: <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
+</body>
+</html>"""
+
+
 @app.get("/webhook")
 async def verify(request: Request):
     params = request.query_params
@@ -262,7 +306,12 @@ async def verify(request: Request):
 
 @app.post("/webhook")
 async def webhook(request: Request):
-    data = await request.json()
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+    if not verify_fb_signature(raw_body, signature):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    data = json.loads(raw_body.decode("utf-8"))
     if data.get("object") != "page":
         return {"status": "ignored"}
 
