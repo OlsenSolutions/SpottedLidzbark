@@ -23,34 +23,34 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 CONTACT_EMAIL = "spotted.lidzbarkw@gmail.com"
+SESSION_TTL_SECONDS = 7200  # 2 godziny - po tym czasie niedokończony szkic wygasa
 
-# Klienci AI oraz Redis
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 rdb = redis.from_url(REDIS_URL, decode_responses=True)
 
 
-# === MODEL ODPOWIEDZI Z GEMINI (STRUCTURED OUTPUT) ===
+# === MODEL ODPOWIEDZI Z GEMINI ===
 class BotDecision(BaseModel):
     action: Literal["ask_time", "publish_now", "schedule", "reject_ad", "reject_violation", "chat"] = Field(
         description=(
-            "ask_time: zgłoszenie jest poprawne i bezpieczne, ale użytkownik nie podał jeszcze kiedy je wrzucić; "
-            "publish_now: użytkownik chce wrzucić teraz i treść jest gotowa; "
-            "schedule: użytkownik podał konkretną datę/godzinę w przyszłości; "
+            "ask_time: użytkownik wysłał treść lub zdjęcie ogłoszenia (lub dopisał kolejne szczegóły do bieżącego zgłoszenia), ale NIE określił jeszcze terminu publikacji; "
+            "publish_now: użytkownik wyraźnie potwierdził publikację TERAZ (np. 'teraz', 'od razu', 'wrzucaj', 'ok wrzuć'); "
+            "schedule: użytkownik wyraźnie podał konkretną datę lub godzinę w przyszłości (np. 'jutro o 18', 'za godzinę', 'o 20:00'); "
             "reject_ad: reklama firmy, usługi, ogłoszenie komercyjne/sprzedażowe; "
             "reject_violation: hejt, wyzywanie konkretnych osób z imienia/nazwiska, groźby, RODO, NSFW, treści nielegalne; "
-            "chat: luźne pytanie niebędące zgłoszeniem na Spotted."
+            "chat: powitanie lub pytanie ogólne bez treści zgłoszenia."
         )
     )
     reply_text: str = Field(
-        description="Krótka, naturalna odpowiedź po polsku do wysłania użytkownikowi na Messengerze."
+        description="Krótka, naturalna odpowiedź po polsku do wysłania na Messengerze."
     )
     clean_post_text: Optional[str] = Field(
         default=None,
-        description="Wyczyszczona treść samego posta na Spotted (bez zwrotów typu 'hej wrzucisz to', zachowaj sens i styl autora)."
+        description="Pełna, połączona treść całego posta ze wszystkich dotychczasowych wiadomości z bieżącej sesji (bez zwrotów typu 'hej wrzucisz to')."
     )
     scheduled_iso: Optional[str] = Field(
         default=None,
-        description="Jeśli action='schedule', dokładny czas publikacji w formacie ISO 8601 w strefie Europe/Warsaw, np. '2026-12-08T18:30:00+01:00'."
+        description="Jeśli action='schedule', dokładny czas publikacji w ISO 8601 w strefie Europe/Warsaw."
     )
 
 
@@ -59,20 +59,19 @@ def build_system_prompt(now_warsaw: datetime) -> str:
 Aktualna data i godzina w Polsce: {now_warsaw.strftime('%Y-%m-%d %H:%M (%A)')}.
 
 Zasady działania:
-1. Przyjmujesz anonimowe zgłoszenia od mieszkańców (tekst i/lub zdjęcie).
-2. ODRZUCAJ REKLAMY (action='reject_ad'): wszelkie promocje firm, usług, linki komercyjne, ogłoszenia kupna/sprzedaży komercyjnej. W reply_text napisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
-3. ODRZUCAJ NARUSZENIA (action='reject_violation'): hejt, nękanie, podawanie pełnych danych osobowych (imię i nazwisko, adres, numer telefonu, tablice rejestracyjne w kontekście oskarżeń), groźby, wulgaryzmy skierowane w kogoś, treści 18+/NSFW (również na załączonym zdjęciu). Uprzejmie odmów publikacji.
-4. Jeśli zgłoszenie jest OK, ale użytkownik nie określił jeszcze terminu (action='ask_time'): zapisz czystą treść posta w `clean_post_text` i zapytaj krótko, czy wrzucić to teraz, czy zaplanować na konkretną godzinę/dzień.
-5. Jeśli użytkownik potwierdził publikację "teraz" / "od razu" (action='publish_now'): upewnij się, że `clean_post_text` zawiera pełną treść z wcześniejszej wiadomości i potwierdź publikację.
-6. Jeśli użytkownik podał godzinę/dzień (action='schedule'): wylicz dokładną datę względem aktualnego czasu ({now_warsaw.strftime('%Y-%m-%d %H:%M')}) i zwróć ją w `scheduled_iso`. Pamiętaj: Facebook wymaga, aby post był zaplanowany minimum 10 minut w przyszłości. Jeśli użytkownik poda godzinę, która już dziś minęła, zaplanuj na jutro lub dopytaj.
-7. Odpowiadaj krótko, naturalnie, po ludzku, bez zbędnego lania wody."""
+1. Składasz zgłoszenie z wszystkich wiadomości i zdjęć wysłanych w bieżącej sesji. Jeśli użytkownik wysyła zgłoszenie w kilku wiadomościach z rzędu (np. najpierw tekst, potem doprecyzowanie, potem zdjęcie), połącz wszystkie te informacje w spójny tekst w polu `clean_post_text`.
+2. ZAWSZE PYTAJ O TERMIN (action='ask_time'): Dopóki użytkownik w aktualnej wiadomości wyraźnie nie napisze, kiedy opublikować (np. "teraz", "od razu", "jutro o 19:00"), NIGDY nie ustawiaj `publish_now` ani `schedule`. Po każdej nowej części zgłoszenia lub zdjęciu zaktualizuj `clean_post_text` i zapytaj krótko: "Dodałem! Czy wrzucić to teraz, czy zaplanować na konkretną godzinę? (Jeśli chcesz coś jeszcze dopisać lub dosłać zdjęcie, śmiało)".
+3. PUBLIKACJA TERAZ (action='publish_now'): Ustaw TYLKO wtedy, gdy użytkownik wyraźnie odpowie, że chce wrzucić post teraz/od razu, i istnieje treść lub zdjęcie do wrzucenia.
+4. PLANOWANIE (action='schedule'): Ustaw TYLKO wtedy, gdy użytkownik poda godzinę/dzień. Wylicz dokładną datę względem {now_warsaw.strftime('%Y-%m-%d %H:%M')} w `scheduled_iso`.
+5. ODRZUCAJ REKLAMY (action='reject_ad'): promocje firm, usług, ogłoszenia komercyjne. Odpisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
+6. ODRZUCAJ NARUSZENIA (action='reject_violation'): hejt, wyzywanie, pełne dane osobowe (imię i nazwisko, telefon, adres, tablice rejestracyjne przy oskarżeniach), groźby, treści 18+/NSFW (również na zdjęciach). Uprzejmie odmów."""
 
 
 # === FUNKCJE POMOCNICZE FACEBOOK API ===
 async def send_fb_message(recipient_id: str, text: str):
     async with httpx.AsyncClient(timeout=15.0) as client:
         await client.post(
-            f"https://graph.facebook.com/v21.0/{PAGE_ID}/messages",
+            f"https://graph.facebook.com/v21.0/me/messages",
             params={"access_token": PAGE_ACCESS_TOKEN},
             json={"recipient": {"id": recipient_id}, "message": {"text": text}},
         )
@@ -80,40 +79,61 @@ async def send_fb_message(recipient_id: str, text: str):
 
 async def publish_to_facebook(
     post_text: str,
-    image_url: Optional[str] = None,
+    image_urls: list[str],
     scheduled_dt: Optional[datetime] = None,
 ) -> dict:
-    """Publikuje post tekstowy lub ze zdjęciem (teraz lub zaplanowany)."""
+    """Publikuje post tekstowy, z jednym zdjęciem lub albumem wielu zdjęć."""
     post_number = await rdb.incr("spotted:post_counter")
     final_message = f"#{post_number}\n{post_text}".strip()
 
-    payload = {
-        "access_token": PAGE_ACCESS_TOKEN,
-    }
-
+    schedule_params = {}
     if scheduled_dt:
-        # Facebook wymaga UNIX timestamp w UTC, min. 10 min do przodu
         min_time = datetime.now(WARSAW_TZ) + timedelta(minutes=11)
         if scheduled_dt < min_time:
             scheduled_dt = min_time
-        payload["published"] = "false"
-        payload["scheduled_publish_time"] = int(scheduled_dt.timestamp())
+        schedule_params["published"] = "false"
+        schedule_params["scheduled_publish_time"] = int(scheduled_dt.timestamp())
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        if image_url:
-            payload["url"] = image_url
-            payload["caption"] = final_message
-            endpoint = f"https://graph.facebook.com/v21.0/{PAGE_ID}/photos"
-        else:
-            payload["message"] = final_message
-            endpoint = f"https://graph.facebook.com/v21.0/{PAGE_ID}/feed"
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        # Brak zdjęć -> zwykły post na /me/feed
+        if not image_urls:
+            payload = {"access_token": PAGE_ACCESS_TOKEN, "message": final_message, **schedule_params}
+            resp = await client.post("https://graph.facebook.com/v21.0/me/feed", data=payload)
+            return resp.json()
 
-        resp = await client.post(endpoint, data=payload)
+        # Jedno zdjęcie -> bezpośrednio na /me/photos
+        if len(image_urls) == 1:
+            payload = {
+                "access_token": PAGE_ACCESS_TOKEN,
+                "url": image_urls[0],
+                "caption": final_message,
+                **schedule_params,
+            }
+            resp = await client.post("https://graph.facebook.com/v21.0/me/photos", data=payload)
+            return resp.json()
+
+        # Wiele zdjęć -> wrzucamy każde jako nieopublikowane i spinamy w /me/feed
+        attached_media = []
+        for url in image_urls:
+            up = await client.post(
+                "https://graph.facebook.com/v21.0/me/photos",
+                data={"access_token": PAGE_ACCESS_TOKEN, "url": url, "published": "false"},
+            )
+            up_json = up.json()
+            if "id" in up_json:
+                attached_media.append({"media_fbid": up_json["id"]})
+
+        payload = {
+            "access_token": PAGE_ACCESS_TOKEN,
+            "message": final_message,
+            "attached_media": json.dumps(attached_media),
+            **schedule_params,
+        }
+        resp = await client.post("https://graph.facebook.com/v21.0/me/feed", data=payload)
         return resp.json()
 
 
 async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
-    """Pobiera obrazek z załącznika Messengera do analizy przez Gemini."""
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             r = await client.get(url)
@@ -126,31 +146,33 @@ async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
 
 
 # === LOGIKA ROZMOWY Z GEMINI + REDIS ===
-async def process_user_turn(user_id: str, user_text: str, image_url: Optional[str]):
+async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[str]):
     state_key = f"spotted:user:{user_id}"
     raw_state = await rdb.get(state_key)
-    state = json.loads(raw_state) if raw_state else {"history": [], "draft_text": None, "draft_image": None}
+    state = json.loads(raw_state) if raw_state else {"history": [], "draft_text": "", "draft_images": []}
 
-    if image_url:
-        state["draft_image"] = image_url
+    # Dopisujemy nowe zdjęcia z tej wiadomości do bieżącego szkicu
+    for img_url in new_image_urls:
+        if img_url not in state["draft_images"]:
+            state["draft_images"].append(img_url)
 
     now_warsaw = datetime.now(WARSAW_TZ)
 
-    # Budujemy kontekst dla Gemini
     context_lines = []
     if state["draft_text"]:
-        context_lines.append(f"[Zapisany wcześniej szkic posta]: {state['draft_text']}")
-    if state["draft_image"]:
-        context_lines.append("[Użytkownik załączył zdjęcie do posta]")
+        context_lines.append(f"[Aktualnie zebrany szkic posta]: {state['draft_text']}")
+    if state["draft_images"]:
+        context_lines.append(f"[Liczba załączonych zdjęć w tym zgłoszeniu]: {len(state['draft_images'])}")
 
-    for msg in state["history"][-6:]:
+    for msg in state["history"][-8:]:
         context_lines.append(f"{msg['role']}: {msg['text']}")
 
-    prompt_text = "\n".join(context_lines) + f"\nUżytkownik teraz: {user_text or '(wysłał samo zdjęcie)'}"
+    current_input = user_text if user_text else f"(użytkownik wysłał {len(new_image_urls)} zdjęcie/zdjęcia bez tekstu)"
+    prompt_text = "\n".join(context_lines) + f"\nNowa wiadomość użytkownika: {current_input}"
 
     contents = [prompt_text]
-    if image_url:
-        img_data = await download_image_bytes(image_url)
+    for img_url in new_image_urls:
+        img_data = await download_image_bytes(img_url)
         if img_data:
             img_bytes, mime_type = img_data
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
@@ -162,7 +184,7 @@ async def process_user_turn(user_id: str, user_text: str, image_url: Optional[st
             system_instruction=build_system_prompt(now_warsaw),
             response_mime_type="application/json",
             response_schema=BotDecision,
-            temperature=0.2,
+            temperature=0.1,
         ),
     )
 
@@ -173,11 +195,15 @@ async def process_user_turn(user_id: str, user_text: str, image_url: Optional[st
 
     # Wykonanie akcji
     if decision.action == "publish_now":
-        final_text = state["draft_text"] or user_text
-        fb_res = await publish_to_facebook(final_text, image_url=state["draft_image"])
+        final_text = state["draft_text"].strip()
+        if not final_text and not state["draft_images"]:
+            await send_fb_message(user_id, "Napisz najpierw treść ogłoszenia lub wyślij zdjęcie, które mam wrzucić.")
+            return
+
+        fb_res = await publish_to_facebook(final_text, image_urls=state["draft_images"])
         if "id" in fb_res or "post_id" in fb_res:
             await send_fb_message(user_id, decision.reply_text)
-            await rdb.delete(state_key)  # Czyścimy szkic po publikacji
+            await rdb.delete(state_key)  # Natychmiastowy reset po publikacji!
         else:
             await send_fb_message(user_id, "Wystąpił błąd techniczny przy publikacji na FB. Spróbuj ponownie za chwilę.")
             print("FB API ERROR:", fb_res)
@@ -187,17 +213,22 @@ async def process_user_turn(user_id: str, user_text: str, image_url: Optional[st
             sched_dt = datetime.fromisoformat(decision.scheduled_iso)
             if sched_dt.tzinfo is None:
                 sched_dt = sched_dt.replace(tzinfo=WARSAW_TZ)
-            final_text = state["draft_text"] or user_text
+
+            final_text = state["draft_text"].strip()
+            if not final_text and not state["draft_images"]:
+                await send_fb_message(user_id, "Napisz najpierw treść ogłoszenia, zanim je zaplanujemy.")
+                return
+
             fb_res = await publish_to_facebook(
                 final_text,
-                image_url=state["draft_image"],
+                image_urls=state["draft_images"],
                 scheduled_dt=sched_dt,
             )
             if "id" in fb_res or "post_id" in fb_res:
                 await send_fb_message(user_id, decision.reply_text)
-                await rdb.delete(state_key)
+                await rdb.delete(state_key)  # Natychmiastowy reset po zaplanowaniu!
             else:
-                await send_fb_message(user_id, "Nie udało się zaplanować posta (sprawdź czy termin jest min. 10 min w przód).")
+                await send_fb_message(user_id, "Nie udało się zaplanować posta (termin musi być min. 10 min w przód).")
                 print("FB SCHEDULE ERROR:", fb_res)
         except Exception as e:
             print("DATETIME PARSE ERROR:", e)
@@ -208,10 +239,10 @@ async def process_user_turn(user_id: str, user_text: str, image_url: Optional[st
         await rdb.delete(state_key)
 
     else:
-        # ask_time lub chat -> zapisujemy stan na 24h
-        state["history"].append({"role": "Użytkownik", "text": user_text or "[zdjęcie]"})
+        # ask_time lub chat -> zapisujemy stan z czasem wygaśnięcia 2h
+        state["history"].append({"role": "Użytkownik", "text": current_input})
         state["history"].append({"role": "Moderator", "text": decision.reply_text})
-        await rdb.set(state_key, json.dumps(state), ex=86400)
+        await rdb.set(state_key, json.dumps(state), ex=SESSION_TTL_SECONDS)
         await send_fb_message(user_id, decision.reply_text)
 
 
@@ -232,21 +263,21 @@ async def webhook(request: Request):
 
     for entry in data.get("entry", []):
         for messaging in entry.get("messaging", []):
-            # Ignoruj echa wiadomości wysłanych przez samego bota
             if messaging.get("message", {}).get("is_echo"):
                 continue
 
             sender_id = messaging["sender"]["id"]
             msg = messaging.get("message", {})
             text = msg.get("text", "")
-            image_url = None
+            image_urls = []
 
             for att in msg.get("attachments", []):
                 if att.get("type") == "image":
-                    image_url = att.get("payload", {}).get("url")
-                    break
+                    url = att.get("payload", {}).get("url")
+                    if url:
+                        image_urls.append(url)
 
-            if text or image_url:
-                await process_user_turn(sender_id, text, image_url)
+            if text or image_urls:
+                await process_user_turn(sender_id, text, image_urls)
 
     return {"status": "ok"}
