@@ -156,7 +156,7 @@ async def process_user_turn(user_id: str, user_text: str, image_url: Optional[st
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
     response = ai_client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=build_system_prompt(now_warsaw),
