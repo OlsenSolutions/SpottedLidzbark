@@ -148,6 +148,11 @@ async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
 # === LOGIKA ROZMOWY Z GEMINI + REDIS ===
 async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[str]):
     state_key = f"spotted:user:{user_id}"
+    if user_text.strip().lower() == "/resetCounterHack":
+        await rdb.delete(state_key)
+        await rdb.delete("spotted:post_counter")
+        await send_fb_message(user_id, "Pamięć sesji i licznik postów zostały wyzerowane.")
+        return
     raw_state = await rdb.get(state_key)
     state = json.loads(raw_state) if raw_state else {"history": [], "draft_text": "", "draft_images": []}
 
