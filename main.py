@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -14,8 +15,6 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Spotted Lidzbark Warmiński Bot")
-
 # === ZMIENNE ŚRODOWISKOWE ===
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN")
@@ -31,6 +30,15 @@ SESSION_TTL_SECONDS = 7200  # 2 godziny — po tym czasie niedokończony szkic w
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 rdb = redis.from_url(REDIS_URL, decode_responses=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await rdb.aclose()
+
+
+app = FastAPI(title="Spotted Lidzbark Warmiński Bot", lifespan=lifespan)
 
 
 # === MODEL DECYZJI GEMINI ===
@@ -116,7 +124,11 @@ async def publish_to_facebook(
     """Publikuje post tekstowy, z jednym zdjęciem lub albumem wielu zdjęć.
     Zwraca: (odpowiedź_fb_json, numer_posta, timestamp_publikacji_lub_None).
     """
-    post_number = existing_post_number if existing_post_number is not None else await rdb.incr("spotted:post_counter")
+    post_number = (
+        existing_post_number
+        if existing_post_number is not None
+        else await rdb.incr("spotted:post_counter")
+    )
     final_message = f"#{post_number}\n{post_text}".strip()
 
     schedule_params = {}
@@ -131,7 +143,11 @@ async def publish_to_facebook(
 
     async with httpx.AsyncClient(timeout=25.0) as client:
         if not image_urls:
-            payload = {"access_token": PAGE_ACCESS_TOKEN, "message": final_message, **schedule_params}
+            payload = {
+                "access_token": PAGE_ACCESS_TOKEN,
+                "message": final_message,
+                **schedule_params,
+            }
             resp = await client.post(f"{GRAPH_API_BASE}/me/feed", data=payload)
             return resp.json(), post_number, scheduled_ts
 
@@ -175,7 +191,9 @@ async def update_scheduled_facebook_post(
     old_post_id = scheduled_record["post_id"]
     post_number = scheduled_record["post_number"]
     old_images = scheduled_record.get("image_urls", [])
-    target_dt = new_scheduled_dt or datetime.fromtimestamp(scheduled_record["scheduled_ts"], tz=WARSAW_TZ)
+    target_dt = new_scheduled_dt or datetime.fromtimestamp(
+        scheduled_record["scheduled_ts"], tz=WARSAW_TZ
+    )
 
     images_changed = merged_images != old_images
     time_changed = new_scheduled_dt is not None
@@ -250,11 +268,25 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         await rdb.delete(state_key)
         await rdb.delete(scheduled_key)
         await rdb.delete("spotted:post_counter")
-        await send_fb_message(user_id, "Pamięć sesji, zaplanowane szkice i licznik postów zostały wyzerowane.")
+        await send_fb_message(
+            user_id,
+            "Pamięć sesji, zaplanowane szkice i licznik postów zostały wyzerowane.",
+        )
+        return
+
+    if not ai_client:
+        await send_fb_message(
+            user_id,
+            "Brak skonfigurowanego klucza GEMINI_API_KEY po stronie serwera.",
+        )
         return
 
     raw_state = await rdb.get(state_key)
-    state = json.loads(raw_state) if raw_state else {"history": [], "draft_text": "", "draft_images": []}
+    state = (
+        json.loads(raw_state)
+        if raw_state
+        else {"history": [], "draft_text": "", "draft_images": []}
+    )
 
     raw_scheduled = await rdb.get(scheduled_key)
     scheduled_record = json.loads(raw_scheduled) if raw_scheduled else None
@@ -267,22 +299,32 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
 
     context_lines = []
     if scheduled_record:
-        sched_time_str = datetime.fromtimestamp(scheduled_record["scheduled_ts"], tz=WARSAW_TZ).strftime("%Y-%m-%d %H:%M")
+        sched_time_str = datetime.fromtimestamp(
+            scheduled_record["scheduled_ts"], tz=WARSAW_TZ
+        ).strftime("%Y-%m-%d %H:%M")
         context_lines.append(
             f"[Ostatnio zaplanowany post użytkownika (nr #{scheduled_record['post_number']}, publikacja: {sched_time_str})]: {scheduled_record['post_text']}"
         )
         if scheduled_record.get("image_urls"):
-            context_lines.append(f"[Liczba zdjęć w zaplanowanym poście]: {len(scheduled_record['image_urls'])}")
+            context_lines.append(
+                f"[Liczba zdjęć w zaplanowanym poście]: {len(scheduled_record['image_urls'])}"
+            )
 
     if state["draft_text"]:
         context_lines.append(f"[Aktualnie zebrany szkic nowego posta]: {state['draft_text']}")
     if state["draft_images"]:
-        context_lines.append(f"[Liczba załączonych zdjęć w bieżącej wiadomości/szkicu]: {len(state['draft_images'])}")
+        context_lines.append(
+            f"[Liczba załączonych zdjęć w bieżącej wiadomości/szkicu]: {len(state['draft_images'])}"
+        )
 
     for msg in state["history"][-8:]:
         context_lines.append(f"{msg['role']}: {msg['text']}")
 
-    current_input = user_text if user_text else f"(użytkownik wysłał {len(new_image_urls)} zdjęcie/zdjęcia bez tekstu)"
+    current_input = (
+        user_text
+        if user_text
+        else f"(użytkownik wysłał {len(new_image_urls)} zdjęcie/zdjęcia bez tekstu)"
+    )
     prompt_text = "\n".join(context_lines) + f"\nNowa wiadomość użytkownika: {current_input}"
 
     contents = [prompt_text]
@@ -306,7 +348,10 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         decision = BotDecision.model_validate_json(response.text)
     except Exception as exc:
         print("GEMINI API ERROR:", exc)
-        await send_fb_message(user_id, "Chwilowy problem z analizą wiadomości. Spróbuj wysłać ją ponownie za chwilę.")
+        await send_fb_message(
+            user_id,
+            "Chwilowy problem z analizą wiadomości. Spróbuj wysłać ją ponownie za chwilę.",
+        )
         return
 
     if decision.clean_post_text:
@@ -314,9 +359,11 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
 
     if decision.action == "update_scheduled":
         if not scheduled_record:
-            # Gdyby zaplanowany post zdążył się już opublikować w międzyczasie
             state["history"].append({"role": "Użytkownik", "text": current_input})
-            reply = "Poprzedni post został już opublikowany na tablicy, więc nie mogę go edytować. Czy wrzucić ten dopisek jako nowy wpis teraz, czy zaplanować na konkretną godzinę?"
+            reply = (
+                "Poprzedni post został już opublikowany na tablicy, więc nie mogę go edytować. "
+                "Czy wrzucić ten dopisek jako nowy wpis teraz, czy zaplanować na konkretną godzinę?"
+            )
             state["history"].append({"role": "Moderator", "text": reply})
             await rdb.set(state_key, json.dumps(state), ex=SESSION_TTL_SECONDS)
             await send_fb_message(user_id, reply)
@@ -332,7 +379,11 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         if decision.scheduled_iso:
             try:
                 parsed_dt = datetime.fromisoformat(decision.scheduled_iso)
-                new_sched_dt = parsed_dt.replace(tzinfo=WARSAW_TZ) if parsed_dt.tzinfo is None else parsed_dt
+                new_sched_dt = (
+                    parsed_dt.replace(tzinfo=WARSAW_TZ)
+                    if parsed_dt.tzinfo is None
+                    else parsed_dt
+                )
             except Exception:
                 new_sched_dt = None
 
@@ -343,26 +394,40 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
             new_scheduled_dt=new_sched_dt,
         )
         if ok and updated_record:
-            ttl = max(60, updated_record["scheduled_ts"] - int(datetime.now(WARSAW_TZ).timestamp()))
+            ttl = max(
+                60,
+                updated_record["scheduled_ts"] - int(datetime.now(WARSAW_TZ).timestamp()),
+            )
             await rdb.set(scheduled_key, json.dumps(updated_record), ex=ttl)
             await rdb.delete(state_key)
             await send_fb_message(user_id, decision.reply_text)
         else:
-            await send_fb_message(user_id, "Nie udało się zaktualizować zaplanowanego posta (być może właśnie się publikuje).")
+            await send_fb_message(
+                user_id,
+                "Nie udało się zaktualizować zaplanowanego posta (być może właśnie się publikuje).",
+            )
         return
 
     if decision.action == "publish_now":
         final_text = state["draft_text"].strip()
         if not final_text and not state["draft_images"]:
-            await send_fb_message(user_id, "Napisz najpierw treść ogłoszenia lub wyślij zdjęcie, które mam wrzucić.")
+            await send_fb_message(
+                user_id,
+                "Napisz najpierw treść ogłoszenia lub wyślij zdjęcie, które mam wrzucić.",
+            )
             return
 
-        fb_res, _, _ = await publish_to_facebook(final_text, image_urls=state["draft_images"])
+        fb_res, _, _ = await publish_to_facebook(
+            final_text, image_urls=state["draft_images"]
+        )
         if "id" in fb_res or "post_id" in fb_res:
             await send_fb_message(user_id, decision.reply_text)
             await rdb.delete(state_key)
         else:
-            await send_fb_message(user_id, "Wystąpił błąd techniczny przy publikacji na FB. Spróbuj ponownie za chwilę.")
+            await send_fb_message(
+                user_id,
+                "Wystąpił błąd techniczny przy publikacji na FB. Spróbuj ponownie za chwilę.",
+            )
             print("FB API ERROR:", fb_res)
 
     elif decision.action == "schedule" and decision.scheduled_iso:
@@ -373,7 +438,9 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
 
             final_text = state["draft_text"].strip()
             if not final_text and not state["draft_images"]:
-                await send_fb_message(user_id, "Napisz najpierw treść ogłoszenia, zanim je zaplanujemy.")
+                await send_fb_message(
+                    user_id, "Napisz najpierw treść ogłoszenia, zanim je zaplanujemy."
+                )
                 return
 
             fb_res, post_number, final_ts = await publish_to_facebook(
@@ -386,7 +453,6 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
                 await send_fb_message(user_id, decision.reply_text)
                 await rdb.delete(state_key)
 
-                # Zapisujemy dane zaplanowanego posta do czasu jego publikacji (na wypadek późniejszej edycji)
                 ttl = max(60, final_ts - int(datetime.now(WARSAW_TZ).timestamp()))
                 record = {
                     "post_id": created_post_id,
@@ -397,11 +463,93 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
                 }
                 await rdb.set(scheduled_key, json.dumps(record), ex=ttl)
             else:
-                await send_fb_message(user_id, "Nie udało się zaplanować posta (termin musi być min. 10 min w przód).")
+                await send_fb_message(
+                    user_id,
+                    "Nie udało się zaplanować posta (termin musi być min. 10 min w przód).",
+                )
                 print("FB SCHEDULE ERROR:", fb_res)
         except Exception as exc:
             print("DATETIME PARSE ERROR:", exc)
-            await send_fb_message(user_id, "Nie zrozumiałem dokładnej godziny. Podaj proszę jeszcze raz (np. 'jutro o 18:00').")
+            await send_fb_message(
+                user_id,
+                "Nie zrozumiałem dokładnej godziny. Podaj proszę jeszcze raz (np. 'jutro o 18:00').",
+            )
 
     elif decision.action in ("reject_ad", "reject_violation"):
-        await send_fb_
+        await send_fb_message(user_id, decision.reply_text)
+        await rdb.delete(state_key)
+
+    else:
+        state["history"].append({"role": "Użytkownik", "text": current_input})
+        state["history"].append({"role": "Moderator", "text": decision.reply_text})
+        await rdb.set(state_key, json.dumps(state), ex=SESSION_TTL_SECONDS)
+        await send_fb_message(user_id, decision.reply_text)
+
+
+# === ENDPOINTY FASTAPI ===
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+async def privacy_policy():
+    return """<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <title>Polityka prywatności — Spotted Lidzbark Warmiński</title>
+  <style>body{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;}</style>
+</head>
+<body>
+  <h1>Polityka prywatności — Spotted Lidzbark Warmiński i okolice</h1>
+  <p>Wiadomości oraz zdjęcia przesyłane na Messengerze do strony <strong>Spotted Lidzbark Warmiński i okolice</strong> są przetwarzane automatycznie wyłącznie w celu moderacji oraz publikacji anonimowych zgłoszeń na tablicy fanpage'a.</p>
+  <h2>Przechowywanie i usuwanie danych użytkowników</h2>
+  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
+  <p>W celu wcześniejszego usunięcia danych lub w innych sprawach związanych z prywatnością skontaktuj się z administratorem: <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
+</body>
+</html>"""
+
+
+@app.get("/webhook")
+async def verify(request: Request):
+    params = request.query_params
+    if (
+        params.get("hub.mode") == "subscribe"
+        and params.get("hub.verify_token") == VERIFY_TOKEN
+    ):
+        return PlainTextResponse(params.get("hub.challenge"))
+    return Response(status_code=403)
+
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+    if not verify_fb_signature(raw_body, signature):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    data = json.loads(raw_body.decode("utf-8"))
+    if data.get("object") != "page":
+        return {"status": "ignored"}
+
+    for entry in data.get("entry", []):
+        for messaging in entry.get("messaging", []):
+            if messaging.get("message", {}).get("is_echo"):
+                continue
+
+            sender_id = messaging["sender"]["id"]
+            msg = messaging.get("message", {})
+            text = msg.get("text", "")
+            image_urls = []
+
+            for att in msg.get("attachments", []):
+                if att.get("type") == "image":
+                    url = att.get("payload", {}).get("url")
+                    if url:
+                        image_urls.append(url)
+
+            if text or image_urls:
+                await process_user_turn(sender_id, text, image_urls)
+
+    return {"status": "ok"}
