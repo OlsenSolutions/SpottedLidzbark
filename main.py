@@ -48,18 +48,20 @@ class BotDecision(BaseModel):
         "publish_now",
         "schedule",
         "update_scheduled",
+        "delete_scheduled",
         "reject_ad",
         "reject_violation",
         "chat",
     ] = Field(
         description=(
-            "ask_time: użytkownik wysłał treść lub zdjęcie nowego ogłoszenia (lub dopisał szczegóły do bieżącego szkicu), ale NIE określił jeszcze terminu publikacji; "
+            "ask_time: użytkownik wysłał treść lub zdjęcie NOWEGO ogłoszenia (gdy nie ma zaplanowanego posta lub wyraźnie zaczyna nowy temat), ale NIE określił jeszcze terminu publikacji; "
             "publish_now: użytkownik wyraźnie potwierdził publikację TERAZ (np. 'teraz', 'od razu', 'wrzucaj', 'ok wrzuć'); "
             "schedule: użytkownik wyraźnie podał konkretną datę lub godzinę w przyszłości dla nowego zgłoszenia (np. 'jutro o 18', 'za godzinę', 'o 20:00'); "
-            "update_scheduled: użytkownik ma aktywny zaplanowany post w pamięci i dopisuje do niego kolejne informacje, poprawia treść lub dosyła zdjęcie (np. 'a dodaj jeszcze, że...', 'zmień godzinę na...', 'dorzuć jeszcze to zdjęcie'); "
+            "update_scheduled: w pamięci jest [Ostatnio zaplanowany post użytkownika], a użytkownik dopisuje do niego szczegóły, poprawia treść, zmienia godzinę lub dosyła zdjęcie (np. 'dopisz, że...', 'a dodaj jeszcze...', 'popraw na...', 'zmień godzinę na...'); "
+            "delete_scheduled: użytkownik prosi o usunięcie, anulowanie lub skasowanie swojego zaplanowanego posta (np. 'usuń post', 'anuluj to ogłoszenie', 'skasuj zaplanowany wpis'); "
             "reject_ad: reklama firmy, usługi, ogłoszenie komercyjne/sprzedażowe; "
             "reject_violation: hejt, wyzywanie konkretnych osób z imienia/nazwiska, groźby, RODO, NSFW, treści nielegalne; "
-            "chat: powitanie lub pytanie ogólne bez treści zgłoszenia."
+            "chat: powitanie, podziękowanie ('dziękuję', 'ok', 'to wszystko') lub pytanie ogólne bez treści ogłoszenia."
         )
     )
     reply_text: str = Field(
@@ -85,12 +87,14 @@ Aktualna data i godzina w Polsce: {now_warsaw.strftime('%Y-%m-%d %H:%M (%A)')}.
 
 Zasady działania:
 1. Składasz zgłoszenie z wszystkich wiadomości i zdjęć wysłanych w bieżącej sesji. Jeśli użytkownik wysyła zgłoszenie w kilku wiadomościach z rzędu (np. najpierw tekst, potem doprecyzowanie, potem zdjęcie), zredaguj wszystkie te informacje w spójny tekst w polu `clean_post_text`, usuwając zwroty skierowane do Ciebie (np. "dopisz jeszcze", "wrzuć to").
-2. EDYCJA ZAPLANOWANEGO POSTA (action='update_scheduled'): Jeśli w kontekście znajduje się informacja `[Ostatnio zaplanowany post użytkownika]` i użytkownik dopisuje lub poprawia szczegóły (np. "a dodaj jeszcze...", "dopisz, że...", "popraw...", "dorzuć to zdjęcie") zamiast zaczynać zupełnie nowy temat, zredaguj czystą, finalną treść posta w `clean_post_text` — ABSOLUTNIE NIE kopiuj słów polecenia skierowanego do Ciebie (np. z "Szukam kluczy żółtych" + "Dopisz, że z niebieską maskotką przy kółku" ma powstać: "Szukam kluczy żółtych z niebieską maskotką przy kółku."). Ustaw `action='update_scheduled'` i potwierdź krótko aktualizację. Jeśli dodatkowo zmienił godzinę publikacji, podaj ją w `scheduled_iso` (w przeciwnym razie zostaw `scheduled_iso` puste). Jeśli użytkownik zaczyna zupełnie nowe, niezwiązane ogłoszenie, użyj standardowo `ask_time`.
-3. ZAWSZE PYTAJ O TERMIN (action='ask_time'): Dla nowego zgłoszenia, dopóki użytkownik wyraźnie nie napisze, kiedy opublikować (np. "teraz", "od razu", "jutro o 19:00"), NIGDY nie ustawiaj `publish_now` ani `schedule`. Po każdej nowej części nowego zgłoszenia zaktualizuj `clean_post_text` i zapytaj krótko: "Dodałem! Czy wrzucić to teraz, czy zaplanować na konkretną godzinę? (Jeśli chcesz coś jeszcze dopisać lub dosłać zdjęcie, śmiało)".
-4. PUBLIKACJA TERAZ (action='publish_now'): Ustaw TYLKO wtedy, gdy użytkownik wyraźnie odpowie, że chce wrzucić post teraz/od razu, i istnieje treść lub zdjęcie do wrzucenia.
-5. PLANOWANIE (action='schedule'): Ustaw TYLKO wtedy, gdy użytkownik poda godzinę/dzień. Wylicz dokładną datę względem {now_warsaw.strftime('%Y-%m-%d %H:%M')} w `scheduled_iso`.
-6. ODRZUCAJ REKLAMY (action='reject_ad'): promocje firm, usług, ogłoszenia komercyjne. Odpisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
-7. ODRZUCAJ NARUSZENIA (action='reject_violation'): hejt, wyzywanie, pełne dane osobowe (imię i nazwisko, telefon, adres, tablice rejestracyjne przy oskarżeniach), groźby, treści 18+/NSFW (również na zdjęciach). Uprzejmie odmów."""
+2. EDYCJA ZAPLANOWANEGO POSTA (action='update_scheduled'): Jeśli w kontekście znajduje się informacja `[Ostatnio zaplanowany post użytkownika]` i użytkownik dopisuje lub poprawia szczegóły (np. "dopisz, że to był Samsung X11", "a dodaj jeszcze...", "popraw...", "zmień godzinę na...", "dorzuć to zdjęcie") zamiast zaczynać zupełnie nowy, niezwiązany temat — OBOWIĄZKOWO ustaw `action='update_scheduled'` (NIGDY `ask_time` ani `schedule`!). Zredaguj czystą, finalną treść posta w `clean_post_text` BEZ słów polecenia skierowanego do Ciebie (np. z "Zgubiłem telefon" + "Dopisz, że to był Samsung X11" ma powstać: "Zgubiłem telefon Samsung X11."). Jeśli dodatkowo zmienił godzinę publikacji, podaj ją w `scheduled_iso` (w przeciwnym razie zostaw `scheduled_iso` puste).
+3. USUWANIE ZAPLANOWANEGO POSTA (action='delete_scheduled'): Jeśli użytkownik prosi o usunięcie, skasowanie lub anulowanie zaplanowanego posta (np. "usuń post", "anuluj", "skasuj to"), ustaw `action='delete_scheduled'`.
+4. PODZIĘKOWANIA I POTWIERDZENIA (action='chat'): Jeśli użytkownik pisze tylko "dziękuję", "ok", "nie, to wszystko", "super" bez nowej treści zgłoszenia, ustaw `action='chat'` i odpowiedz krótko.
+5. ZAWSZE PYTAJ O TERMIN DLA NOWEGO POSTA (action='ask_time'): Jeśli użytkownik wysyła zupełnie NOWE ogłoszenie (nie jest to dopisek do `[Ostatnio zaplanowany post użytkownika]`), dopóki wyraźnie nie napisze, kiedy opublikować (np. "teraz", "od razu", "jutro o 19:00"), ustaw `action='ask_time'`, zaktualizuj `clean_post_text` i zapytaj krótko: "Dodałem! Czy wrzucić to teraz, czy zaplanować na konkretną godzinę? (Jeśli chcesz coś jeszcze dopisać lub dosłać zdjęcie, śmiało)".
+6. PUBLIKACJA TERAZ (action='publish_now'): Ustaw TYLKO wtedy, gdy użytkownik wyraźnie odpowie, że chce wrzucić nowy szkic teraz/od razu.
+7. PLANOWANIE NOWEGO POSTA (action='schedule'): Ustaw TYLKO wtedy, gdy użytkownik poda godzinę/dzień dla nowego szkicu. Wylicz dokładną datę względem {now_warsaw.strftime('%Y-%m-%d %H:%M')} w `scheduled_iso`.
+8. ODRZUCAJ REKLAMY (action='reject_ad'): promocje firm, usług, ogłoszenia komercyjne. Odpisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
+9. ODRZUCAJ NARUSZENIA (action='reject_violation'): hejt, wyzywanie, pełne dane osobowe (imię i nazwisko, telefon, adres, tablice rejestracyjne przy oskarżeniach), groźby, treści 18+/NSFW (również na zdjęciach). Uprzejmie odmów."""
 
 
 # === FUNKCJE POMOCNICZE FACEBOOK API ===
@@ -117,6 +121,21 @@ async def send_fb_message(recipient_id: str, text: str) -> None:
         )
         if resp.status_code >= 400:
             print("FB SEND MESSAGE ERROR:", resp.status_code, resp.text)
+
+
+async def delete_facebook_post(post_id: str) -> bool:
+    """Usuwa zaplanowany lub opublikowany post z Facebooka przez Graph API."""
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.delete(
+            f"{GRAPH_API_BASE}/{post_id}",
+            params={"access_token": PAGE_ACCESS_TOKEN},
+        )
+        if resp.status_code < 400:
+            res_json = resp.json()
+            if res_json.get("success") is True or res_json is True:
+                return True
+        print("FB DELETE POST ERROR:", post_id, resp.status_code, resp.text)
+        return False
 
 
 async def publish_to_facebook(
@@ -221,14 +240,9 @@ async def update_scheduled_facebook_post(
 
     # Jeśli doszło nowe zdjęcie (lub zmieniła się godzina / edycja w miejscu nie zadziałała):
     # usuwamy stary zaplanowany wpis i planujemy zaktualizowany pod tym samym numerem #N
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        del_resp = await client.delete(
-            f"{GRAPH_API_BASE}/{old_post_id}",
-            params={"access_token": PAGE_ACCESS_TOKEN},
-        )
-        if del_resp.status_code >= 400:
-            print("FB DELETE OLD SCHEDULED ERROR:", del_resp.status_code, del_resp.text)
-            return False, None
+    deleted = await delete_facebook_post(old_post_id)
+    if not deleted:
+        return False, None
 
     fb_res, _, final_ts = await publish_to_facebook(
         post_text=new_post_text,
@@ -358,11 +372,35 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         )
         return
 
-    if decision.clean_post_text:
-        state["draft_text"] = decision.clean_post_text
+    # === USUWANIE ZAPLANOWANEGO POSTA ===
+    if decision.action == "delete_scheduled":
+        if not scheduled_record:
+            await rdb.delete(state_key)
+            await send_fb_message(
+                user_id,
+                "Nie masz obecnie żadnego aktywnego zaplanowanego posta do usunięcia (mógł się już opublikować lub wygasnąć).",
+            )
+            return
 
+        deleted = await delete_facebook_post(scheduled_record["post_id"])
+        if deleted:
+            await rdb.delete(scheduled_key)
+            await rdb.delete(state_key)
+            await send_fb_message(
+                user_id,
+                f"Usunąłem zaplanowany post #{scheduled_record['post_number']} z harmonogramu strony.",
+            )
+        else:
+            await send_fb_message(
+                user_id,
+                "Nie udało się usunąć posta przez API Facebooka (być może właśnie się publikuje lub został już usunięty ręcznie).",
+            )
+        return
+
+    # === EDYCJA ZAPLANOWANEGO POSTA ===
     if decision.action == "update_scheduled":
         if not scheduled_record:
+            state["draft_text"] = (decision.clean_post_text or state["draft_text"]).strip()
             state["history"].append({"role": "Użytkownik", "text": current_input})
             reply = (
                 "Poprzedni post został już opublikowany na tablicy, więc nie mogę go edytować. "
@@ -411,6 +449,9 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
                 "Nie udało się zaktualizować zaplanowanego posta (być może właśnie się publikuje).",
             )
         return
+
+    if decision.clean_post_text:
+        state["draft_text"] = decision.clean_post_text
 
     if decision.action == "publish_now":
         final_text = state["draft_text"].strip()
