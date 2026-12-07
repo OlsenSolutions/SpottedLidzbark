@@ -67,7 +67,11 @@ class BotDecision(BaseModel):
     )
     clean_post_text: Optional[str] = Field(
         default=None,
-        description="Pełna, połączona treść całego posta ze wszystkich dotychczasowych wiadomości (w tym połączona z treścią już zaplanowanego posta przy action='update_scheduled').",
+        description=(
+            "Czysta, gotowa do publikacji treść samego ogłoszenia — BEZ poleceń kierowanych do bota "
+            "(usuń zwroty typu 'Dopisz, że...', 'A dodaj jeszcze, że...', 'Popraw...', 'Wrzuć to'). "
+            "Przy action='update_scheduled' zredaguj spójnie dotychczasową treść posta z nową informacją."
+        ),
     )
     scheduled_iso: Optional[str] = Field(
         default=None,
@@ -80,8 +84,8 @@ def build_system_prompt(now_warsaw: datetime) -> str:
 Aktualna data i godzina w Polsce: {now_warsaw.strftime('%Y-%m-%d %H:%M (%A)')}.
 
 Zasady działania:
-1. Składasz zgłoszenie z wszystkich wiadomości i zdjęć wysłanych w bieżącej sesji. Jeśli użytkownik wysyła zgłoszenie w kilku wiadomościach z rzędu (np. najpierw tekst, potem doprecyzowanie, potem zdjęcie), połącz wszystkie te informacje w spójny tekst w polu `clean_post_text`.
-2. EDYCJA ZAPLANOWANEGO POSTA (action='update_scheduled'): Jeśli w kontekście znajduje się informacja `[Ostatnio zaplanowany post użytkownika]` i użytkownik dopisuje kolejną rzecz (np. "a dodaj jeszcze...", "dopisz, że...", "popraw...", "dorzuć to zdjęcie") zamiast zaczynać zupełnie nowy temat, połącz dotychczasową treść zaplanowanego posta z nową informacją w `clean_post_text`, ustaw `action='update_scheduled'` i potwierdź krótko aktualizację zaplanowanego wpisu. Jeśli dodatkowo zmienił godzinę publikacji, podaj ją w `scheduled_iso` (w przeciwnym razie zostaw `scheduled_iso` puste). Jeśli użytkownik zaczyna zupełnie nowe, niezwiązane ogłoszenie, użyj standardowo `ask_time`.
+1. Składasz zgłoszenie z wszystkich wiadomości i zdjęć wysłanych w bieżącej sesji. Jeśli użytkownik wysyła zgłoszenie w kilku wiadomościach z rzędu (np. najpierw tekst, potem doprecyzowanie, potem zdjęcie), zredaguj wszystkie te informacje w spójny tekst w polu `clean_post_text`, usuwając zwroty skierowane do Ciebie (np. "dopisz jeszcze", "wrzuć to").
+2. EDYCJA ZAPLANOWANEGO POSTA (action='update_scheduled'): Jeśli w kontekście znajduje się informacja `[Ostatnio zaplanowany post użytkownika]` i użytkownik dopisuje lub poprawia szczegóły (np. "a dodaj jeszcze...", "dopisz, że...", "popraw...", "dorzuć to zdjęcie") zamiast zaczynać zupełnie nowy temat, zredaguj czystą, finalną treść posta w `clean_post_text` — ABSOLUTNIE NIE kopiuj słów polecenia skierowanego do Ciebie (np. z "Szukam kluczy żółtych" + "Dopisz, że z niebieską maskotką przy kółku" ma powstać: "Szukam kluczy żółtych z niebieską maskotką przy kółku."). Ustaw `action='update_scheduled'` i potwierdź krótko aktualizację. Jeśli dodatkowo zmienił godzinę publikacji, podaj ją w `scheduled_iso` (w przeciwnym razie zostaw `scheduled_iso` puste). Jeśli użytkownik zaczyna zupełnie nowe, niezwiązane ogłoszenie, użyj standardowo `ask_time`.
 3. ZAWSZE PYTAJ O TERMIN (action='ask_time'): Dla nowego zgłoszenia, dopóki użytkownik wyraźnie nie napisze, kiedy opublikować (np. "teraz", "od razu", "jutro o 19:00"), NIGDY nie ustawiaj `publish_now` ani `schedule`. Po każdej nowej części nowego zgłoszenia zaktualizuj `clean_post_text` i zapytaj krótko: "Dodałem! Czy wrzucić to teraz, czy zaplanować na konkretną godzinę? (Jeśli chcesz coś jeszcze dopisać lub dosłać zdjęcie, śmiało)".
 4. PUBLIKACJA TERAZ (action='publish_now'): Ustaw TYLKO wtedy, gdy użytkownik wyraźnie odpowie, że chce wrzucić post teraz/od razu, i istnieje treść lub zdjęcie do wrzucenia.
 5. PLANOWANIE (action='schedule'): Ustaw TYLKO wtedy, gdy użytkownik poda godzinę/dzień. Wylicz dokładną datę względem {now_warsaw.strftime('%Y-%m-%d %H:%M')} w `scheduled_iso`.
