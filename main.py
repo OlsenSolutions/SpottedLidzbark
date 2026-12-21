@@ -78,7 +78,7 @@ class BotDecision(BaseModel):
             "schedule: użytkownik wyraźnie podał konkretną datę lub godzinę w przyszłości dla nowego zgłoszenia (np. 'jutro o 18', 'za godzinę', 'o 20:00'); "
             "update_scheduled: w pamięci jest [Ostatnio zaplanowany post użytkownika], a użytkownik dopisuje do niego szczegóły, poprawia treść, zmienia godzinę lub dosyła zdjęcie (np. 'dopisz, że...', 'a dodaj jeszcze...', 'popraw na...', 'zmień godzinę na...'); "
             "delete_scheduled: użytkownik prosi o usunięcie, anulowanie lub skasowanie swojego zaplanowanego posta (np. 'usuń post', 'anuluj to ogłoszenie', 'skasuj zaplanowany wpis'); "
-            "reject_ad: reklama firmy, usługi, ogłoszenie komercyjne/sprzedażowe; "
+            "reject_ad: reklama firmy lub zarobkowo świadczonych usług (NIE dotyczy osób prywatnych, które chcą coś sprzedać, kupić, oddać lub zamienić); "
             "reject_violation: hejt, wyzywanie konkretnych osób z imienia/nazwiska, groźby, RODO, NSFW, treści nielegalne; "
             "chat: powitanie, podziękowanie ('dziękuję', 'ok', 'to wszystko') lub pytanie ogólne bez treści ogłoszenia."
         )
@@ -112,7 +112,7 @@ Zasady działania:
 5. ZAWSZE PYTAJ O TERMIN DLA NOWEGO POSTA (action='ask_time'): Jeśli użytkownik wysyła zupełnie NOWE ogłoszenie (nie jest to dopisek do `[Ostatnio zaplanowany post użytkownika]`), dopóki wyraźnie nie napisze, kiedy opublikować (np. "teraz", "od razu", "jutro o 19:00"), ustaw `action='ask_time'`, zaktualizuj `clean_post_text` i zapytaj krótko: "Dodałem! Czy wrzucić to teraz, czy zaplanować na konkretną godzinę? (Jeśli chcesz coś jeszcze dopisać lub dosłać zdjęcie, śmiało)".
 6. PUBLIKACJA TERAZ (action='publish_now'): Ustaw TYLKO wtedy, gdy użytkownik wyraźnie odpowie, że chce wrzucić nowy szkic teraz/od razu.
 7. PLANOWANIE NOWEGO POSTA (action='schedule'): Ustaw TYLKO wtedy, gdy użytkownik poda godzinę/dzień dla nowego szkicu. Wylicz dokładną datę względem {now_warsaw.strftime('%Y-%m-%d %H:%M')} w `scheduled_iso`.
-8. ODRZUCAJ REKLAMY (action='reject_ad'): promocje firm, usług, ogłoszenia komercyjne. Odpisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
+8. ODRZUCAJ REKLAMY FIRM (action='reject_ad'): promocje firm, sklepów i zarobkowo świadczonych usług. NIE odrzucaj prywatnych ogłoszeń mieszkańców, którzy chcą coś sprzedać, kupić, oddać, zamienić lub wynająć (np. "Sprzedam bilet", "Sprzedam rower", "Kupię wózek") — to zwykłe zgłoszenia, więc postępuj z nimi według punktów 1–7. Jeśli nie widać wyraźnie, że pisze firma, uznaj ogłoszenie za prywatne. Przy odrzuceniu odpisz: "W sprawach reklam i ogłoszeń komercyjnych prosimy o kontakt mailowy: {CONTACT_EMAIL}".
 9. ODRZUCAJ NARUSZENIA (action='reject_violation'): hejt, wyzywanie, pełne dane osobowe (imię i nazwisko, telefon, adres, tablice rejestracyjne przy oskarżeniach), groźby, treści 18+/NSFW (również na zdjęciach). Uprzejmie odmów."""
 
 
