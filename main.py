@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
@@ -5,6 +6,7 @@ import json
 import os
 from datetime import datetime, timedelta
 from typing import Literal, Optional
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -22,14 +24,31 @@ PAGE_ID = os.getenv("PAGE_ID")
 APP_SECRET = os.getenv("APP_SECRET")  # Opcjonalnie: Klucz tajny aplikacji z Meta Basic Settings
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+# Opcjonalnie: tajna komenda zerująca licznik postów. Bez tej zmiennej reset jest wyłączony.
+RESET_COMMAND = os.getenv("RESET_COMMAND", "").strip()
 
 GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 CONTACT_EMAIL = "spotted.lidzbarkw@gmail.com"
 SESSION_TTL_SECONDS = 7200  # 2 godziny — po tym czasie niedokończony szkic wygasa
+PROCESSED_TTL_SECONDS = 172800  # 48 godzin — tak długo pamiętamy ID obsłużonych wiadomości
+
+WELCOME_TEXT = (
+    "Cześć! Wyślij mi treść ogłoszenia (możesz dodać zdjęcia), a zapytam, kiedy je opublikować: "
+    "od razu czy o wybranej godzinie. Post pojawi się na stronie anonimowo.\n\n"
+    "Hi! Send me your announcement (photos are welcome) and I will ask when to publish it: "
+    "now or at a chosen time. It will appear on the Page anonymously."
+)
+UNSUPPORTED_TEXT = (
+    "Obsługuję tylko tekst i zdjęcia. Filmów, nagrań głosowych, plików i naklejek nie mogę opublikować.\n\n"
+    "I can only handle text and photos, not videos, voice messages, files or stickers."
+)
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 rdb = redis.from_url(REDIS_URL, decode_responses=True)
+
+# Wiadomości jednej osoby obsługujemy po kolei, żeby szkic się nie nadpisywał
+user_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 @asynccontextmanager
@@ -113,14 +132,18 @@ def verify_fb_signature(raw_body: bytes, signature_header: Optional[str]) -> boo
 
 
 async def send_fb_message(recipient_id: str, text: str) -> None:
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(
-            f"{GRAPH_API_BASE}/me/messages",
-            params={"access_token": PAGE_ACCESS_TOKEN},
-            json={"recipient": {"id": recipient_id}, "message": {"text": text}},
-        )
-        if resp.status_code >= 400:
-            print("FB SEND MESSAGE ERROR:", resp.status_code, resp.text)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{GRAPH_API_BASE}/me/messages",
+                params={"access_token": PAGE_ACCESS_TOKEN},
+                json={"recipient": {"id": recipient_id}, "message": {"text": text}},
+            )
+            if resp.status_code >= 400:
+                print("FB SEND MESSAGE ERROR:", resp.status_code, resp.text)
+    except httpx.HTTPError as exc:
+        # Nieudana odpowiedź nie może przerwać obsługi posta, który już powstał
+        print("FB SEND MESSAGE ERROR:", type(exc).__name__)
 
 
 async def delete_facebook_post(post_id: str) -> bool:
@@ -267,11 +290,12 @@ async def update_scheduled_facebook_post(
 
 async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             r = await client.get(url)
-            if r.status_code == 200:
-                mime = r.headers.get("content-type", "image/jpeg").split(";")[0]
+            mime = r.headers.get("content-type", "image/jpeg").split(";")[0]
+            if r.status_code == 200 and mime.startswith("image/"):
                 return r.content, mime
+            print("IMAGE DOWNLOAD ERROR:", r.status_code, mime)
     except Exception as exc:
         print("IMAGE DOWNLOAD ERROR:", exc)
     return None
@@ -282,7 +306,7 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
     state_key = f"spotted:user:{user_id}"
     scheduled_key = f"spotted:scheduled:{user_id}"
 
-    if user_text.strip().lower() == "/resetcounterhack":
+    if RESET_COMMAND and user_text.strip() == RESET_COMMAND:
         await rdb.delete(state_key)
         await rdb.delete(scheduled_key)
         await rdb.delete("spotted:post_counter")
@@ -296,6 +320,17 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         await send_fb_message(
             user_id,
             "Brak skonfigurowanego klucza GEMINI_API_KEY po stronie serwera.",
+        )
+        return
+
+    # Zdjęcia, którego nie da się pobrać, nie można zmoderować, więc nie trafia do szkicu
+    images = await asyncio.gather(*(download_image_bytes(url) for url in new_image_urls))
+    if any(image is None for image in images):
+        await send_fb_message(
+            user_id,
+            "Nie udało mi się pobrać zdjęcia, więc nie dodałem tej wiadomości do ogłoszenia. "
+            "Wyślij ją proszę ponownie razem ze zdjęciem.\n\n"
+            "I could not download the photo, so this message was not added. Please send it again.",
         )
         return
 
@@ -346,14 +381,11 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
     prompt_text = "\n".join(context_lines) + f"\nNowa wiadomość użytkownika: {current_input}"
 
     contents = [prompt_text]
-    for img_url in new_image_urls:
-        img_data = await download_image_bytes(img_url)
-        if img_data:
-            img_bytes, mime_type = img_data
-            contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+    for img_bytes, mime_type in images:
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
     try:
-        response = ai_client.models.generate_content(
+        response = await ai_client.aio.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=contents,
             config=types.GenerateContentConfig(
@@ -531,7 +563,83 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         await send_fb_message(user_id, decision.reply_text)
 
 
+async def handle_messaging_event(messaging: dict) -> None:
+    """Obsługuje jedno zdarzenie z webhooka, pomijając ponowione dostarczenia."""
+    msg = messaging.get("message") or {}
+    postback = messaging.get("postback")
+    if msg.get("is_echo") or not (msg or postback):
+        return
+
+    sender_id = messaging["sender"]["id"]
+    text = msg.get("text", "")
+    image_urls = []
+    unsupported = False
+    for att in msg.get("attachments", []):
+        payload = att.get("payload") or {}
+        if att.get("type") == "image" and not payload.get("sticker_id"):
+            if payload.get("url"):
+                image_urls.append(payload["url"])
+        elif att.get("type") in ("image", "video", "audio", "file") or not text:
+            unsupported = True
+
+    event_id = (
+        msg.get("mid")
+        or (postback or {}).get("mid")
+        or f"{sender_id}:{messaging.get('timestamp')}"
+    )
+    is_new = await rdb.set(
+        f"spotted:processed:{event_id}", "1", nx=True, ex=PROCESSED_TTL_SECONDS
+    )
+    if not is_new:
+        return
+
+    lock = user_locks.setdefault(sender_id, asyncio.Lock())
+    async with lock:
+        try:
+            if postback:
+                await send_fb_message(sender_id, WELCOME_TEXT)
+                return
+            if unsupported:
+                await send_fb_message(sender_id, UNSUPPORTED_TEXT)
+            if text or image_urls:
+                await process_user_turn(sender_id, text, image_urls)
+        except Exception as exc:
+            # Nie zwracamy błędu do Meta: ponowienie mogłoby opublikować post drugi raz
+            print("PROCESSING ERROR:", type(exc).__name__, exc)
+            await send_fb_message(
+                sender_id,
+                "Wystąpił błąd techniczny. Zanim wyślesz wiadomość ponownie, sprawdź, "
+                "czy post nie pojawił się już na stronie.",
+            )
+
+
 # === ENDPOINTY FASTAPI ===
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
+async def home():
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spotted Lidzbark Bot</title>
+  <style>body{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;}</style>
+</head>
+<body>
+  <h1>Spotted Lidzbark Bot</h1>
+  <p>This is the backend of the Messenger bot for the Facebook Page <strong>Spotted Lidzbark Warmiński i okolice</strong>. Residents use the bot in Messenger. There is no login on this website.</p>
+  <h2>How it works</h2>
+  <ol>
+    <li>Send the Page a message in Messenger with the text of your announcement. You can add photos.</li>
+    <li>The bot checks the content and asks when to publish it.</li>
+    <li>Reply "teraz" (now) or give a time, for example "jutro o 18:00" (tomorrow at 18:00).</li>
+    <li>The post appears on the Page, without the sender's name.</li>
+  </ol>
+  <p lang="pl">Bot przyjmuje anonimowe ogłoszenia mieszkańców przez Messengera i publikuje je na stronie Spotted Lidzbark Warmiński i okolice.</p>
+  <p><a href="/privacy">Privacy policy / Polityka prywatności</a></p>
+</body>
+</html>"""
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -549,9 +657,23 @@ async def privacy_policy():
 <body>
   <h1>Polityka prywatności — Spotted Lidzbark Warmiński i okolice</h1>
   <p>Wiadomości oraz zdjęcia przesyłane na Messengerze do strony <strong>Spotted Lidzbark Warmiński i okolice</strong> są przetwarzane automatycznie wyłącznie w celu moderacji oraz publikacji anonimowych zgłoszeń na tablicy fanpage'a.</p>
+  <h2>Administrator i podmioty przetwarzające dane</h2>
+  <p>Administratorem danych jest <strong>Olsen Solutions Tomasz Rozwadowski</strong> (Polska). Korzystamy z usług:</p>
+  <ul>
+    <li><strong>Google LLC</strong> (Gemini API): automatyczna moderacja treści i zdjęć oraz przygotowanie odpowiedzi,</li>
+    <li><strong>Railway Corp.</strong>: hosting aplikacji i tymczasowej pamięci podręcznej (Redis).</li>
+  </ul>
+  <p>Wiadomości są wysyłane przez Messengera, a posty publikowane na Facebooku, czyli w usługach firmy Meta.</p>
   <h2>Przechowywanie i usuwanie danych użytkowników</h2>
-  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
+  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Techniczne identyfikatory wiadomości, bez ich treści, przechowujemy do 48 godzin, aby nie opublikować tego samego zgłoszenia dwa razy. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
   <p>W celu wcześniejszego usunięcia danych lub w innych sprawach związanych z prywatnością skontaktuj się z administratorem: <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
+  <div lang="en">
+    <h2>Privacy policy in English</h2>
+    <p>Messages and photos sent in Messenger to the Page <strong>Spotted Lidzbark Warmiński i okolice</strong> are processed automatically, only to moderate and publish anonymous submissions on the Page.</p>
+    <p>The data controller is <strong>Olsen Solutions Tomasz Rozwadowski</strong> (Poland). We use <strong>Google LLC</strong> (Gemini API) to moderate text and photos and prepare replies, and <strong>Railway Corp.</strong> to host the application and its temporary storage (Redis). Messages are sent through Messenger and posts are published on Facebook, which are Meta services.</p>
+    <p>Draft submissions are kept for up to 2 hours, or until a scheduled post is published, and are then deleted automatically. Technical message identifiers, without message content, are kept for up to 48 hours to prevent duplicate posts. Published posts do not contain the sender's personal data.</p>
+    <p>To have your data deleted earlier, or for other privacy questions, contact <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
+  </div>
 </body>
 </html>"""
 
@@ -580,21 +702,6 @@ async def webhook(request: Request):
 
     for entry in data.get("entry", []):
         for messaging in entry.get("messaging", []):
-            if messaging.get("message", {}).get("is_echo"):
-                continue
-
-            sender_id = messaging["sender"]["id"]
-            msg = messaging.get("message", {})
-            text = msg.get("text", "")
-            image_urls = []
-
-            for att in msg.get("attachments", []):
-                if att.get("type") == "image":
-                    url = att.get("payload", {}).get("url")
-                    if url:
-                        image_urls.append(url)
-
-            if text or image_urls:
-                await process_user_turn(sender_id, text, image_urls)
+            await handle_messaging_event(messaging)
 
     return {"status": "ok"}
