@@ -33,10 +33,16 @@ CONTACT_EMAIL = "spotted.lidzbarkw@gmail.com"
 SESSION_TTL_SECONDS = 7200  # 2 godziny — po tym czasie niedokończony szkic wygasa
 PROCESSED_TTL_SECONDS = 172800  # 48 godzin — tak długo pamiętamy ID obsłużonych wiadomości
 
+INTRO_TTL_SECONDS = 86400  # 24 godziny — po tym czasie bot przedstawia się ponownie
+
+INTRO_TEXT = (
+    "Cześć, jestem inteligentnym asystentem AI Spotted! 🤖\n"
+    "Hi, I'm the Spotted AI assistant!"
+)
 WELCOME_TEXT = (
-    "Cześć! Wyślij mi treść ogłoszenia (możesz dodać zdjęcia), a zapytam, kiedy je opublikować: "
+    "Wyślij mi treść ogłoszenia (możesz dodać zdjęcia), a zapytam, kiedy je opublikować: "
     "od razu czy o wybranej godzinie. Post pojawi się na stronie anonimowo.\n\n"
-    "Hi! Send me your announcement (photos are welcome) and I will ask when to publish it: "
+    "Send me your announcement (photos are welcome) and I will ask when to publish it: "
     "now or at a chosen time. It will appear on the Page anonymously."
 )
 UNSUPPORTED_TEXT = (
@@ -596,6 +602,9 @@ async def handle_messaging_event(messaging: dict) -> None:
     lock = user_locks.setdefault(sender_id, asyncio.Lock())
     async with lock:
         try:
+            # Rozmówca musi wiedzieć, że pisze z AI (AI Act, zasady Messengera)
+            if await rdb.set(f"spotted:intro:{sender_id}", "1", nx=True, ex=INTRO_TTL_SECONDS):
+                await send_fb_message(sender_id, INTRO_TEXT)
             if postback:
                 await send_fb_message(sender_id, WELCOME_TEXT)
                 return
@@ -665,13 +674,13 @@ async def privacy_policy():
   </ul>
   <p>Wiadomości są wysyłane przez Messengera, a posty publikowane na Facebooku, czyli w usługach firmy Meta.</p>
   <h2>Przechowywanie i usuwanie danych użytkowników</h2>
-  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Techniczne identyfikatory wiadomości, bez ich treści, przechowujemy do 48 godzin, aby nie opublikować tego samego zgłoszenia dwa razy. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
+  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Techniczne identyfikatory wiadomości, bez ich treści, przechowujemy do 48 godzin, aby nie opublikować tego samego zgłoszenia dwa razy. Przez 24 godziny pamiętamy też, że bot już się przedstawił danej osobie. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
   <p>W celu wcześniejszego usunięcia danych lub w innych sprawach związanych z prywatnością skontaktuj się z administratorem: <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
   <div lang="en">
     <h2>Privacy policy in English</h2>
     <p>Messages and photos sent in Messenger to the Page <strong>Spotted Lidzbark Warmiński i okolice</strong> are processed automatically, only to moderate and publish anonymous submissions on the Page.</p>
     <p>The data controller is <strong>Olsen Solutions Tomasz Rozwadowski</strong> (Poland). We use <strong>Google LLC</strong> (Gemini API) to moderate text and photos and prepare replies, and <strong>Railway Corp.</strong> to host the application and its temporary storage (Redis). Messages are sent through Messenger and posts are published on Facebook, which are Meta services.</p>
-    <p>Draft submissions are kept for up to 2 hours, or until a scheduled post is published, and are then deleted automatically. Technical message identifiers, without message content, are kept for up to 48 hours to prevent duplicate posts. Published posts do not contain the sender's personal data.</p>
+    <p>Draft submissions are kept for up to 2 hours, or until a scheduled post is published, and are then deleted automatically. Technical message identifiers, without message content, are kept for up to 48 hours to prevent duplicate posts. For 24 hours we also remember that the bot has introduced itself to a given person. Published posts do not contain the sender's personal data.</p>
     <p>To have your data deleted earlier, or for other privacy questions, contact <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
   </div>
 </body>
