@@ -17,6 +17,8 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from panel import MIN_PASSWORD_LENGTH, create_panel_router, record_activity
+
 # === ZMIENNE ŚRODOWISKOWE ===
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 PAGE_ACCESS_TOKEN = os.getenv("PAGE_ACCESS_TOKEN")
@@ -26,6 +28,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 # Opcjonalnie: tajna komenda zerująca licznik postów. Bez tej zmiennej reset jest wyłączony.
 RESET_COMMAND = os.getenv("RESET_COMMAND", "").strip()
+# Opcjonalnie: hasło do panelu moderatora pod /panel (min. 12 znaków). Bez niego panel jest wyłączony.
+PANEL_PASSWORD = os.getenv("PANEL_PASSWORD", "").strip()
+PANEL_ENABLED = len(PANEL_PASSWORD) >= MIN_PASSWORD_LENGTH
 
 GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
 WARSAW_TZ = ZoneInfo("Europe/Warsaw")
@@ -137,7 +142,19 @@ def verify_fb_signature(raw_body: bytes, signature_header: Optional[str]) -> boo
     return hmac.compare_digest(f"sha256={expected_sig}", signature_header)
 
 
-async def send_fb_message(recipient_id: str, text: str) -> None:
+async def record_panel_activity(
+    direction: str, user_id: str, text: str, image_count: int = 0
+) -> None:
+    """Dopisuje wiadomość do listy w panelu; błąd panelu nie może zatrzymać bota."""
+    if not PANEL_ENABLED or (RESET_COMMAND and text.strip() == RESET_COMMAND):
+        return
+    try:
+        await record_activity(rdb, direction, user_id, text, image_count)
+    except redis.RedisError as exc:
+        print("PANEL ACTIVITY ERROR:", type(exc).__name__)
+
+
+async def send_fb_message(recipient_id: str, text: str) -> bool:
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
@@ -147,9 +164,13 @@ async def send_fb_message(recipient_id: str, text: str) -> None:
             )
             if resp.status_code >= 400:
                 print("FB SEND MESSAGE ERROR:", resp.status_code, resp.text)
+                return False
     except httpx.HTTPError as exc:
         # Nieudana odpowiedź nie może przerwać obsługi posta, który już powstał
         print("FB SEND MESSAGE ERROR:", type(exc).__name__)
+        return False
+    await record_panel_activity("out", recipient_id, text)
+    return True
 
 
 async def delete_facebook_post(post_id: str) -> bool:
@@ -599,6 +620,11 @@ async def handle_messaging_event(messaging: dict) -> None:
     if not is_new:
         return
 
+    if postback:
+        await record_panel_activity("in", sender_id, "(Get Started button)")
+    else:
+        await record_panel_activity("in", sender_id, text or "(no text)", len(image_urls))
+
     lock = user_locks.setdefault(sender_id, asyncio.Lock())
     async with lock:
         try:
@@ -620,6 +646,15 @@ async def handle_messaging_event(messaging: dict) -> None:
                 "Wystąpił błąd techniczny. Zanim wyślesz wiadomość ponownie, sprawdź, "
                 "czy post nie pojawił się już na stronie.",
             )
+
+
+# === PANEL MODERATORA ===
+if PANEL_ENABLED:
+    app.include_router(
+        create_panel_router(
+            rdb, PANEL_PASSWORD, GRAPH_API_BASE, PAGE_ACCESS_TOKEN, send_fb_message
+        )
+    )
 
 
 # === ENDPOINTY FASTAPI ===
@@ -674,13 +709,13 @@ async def privacy_policy():
   </ul>
   <p>Wiadomości są wysyłane przez Messengera, a posty publikowane na Facebooku, czyli w usługach firmy Meta.</p>
   <h2>Przechowywanie i usuwanie danych użytkowników</h2>
-  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Techniczne identyfikatory wiadomości, bez ich treści, przechowujemy do 48 godzin, aby nie opublikować tego samego zgłoszenia dwa razy. Przez 24 godziny pamiętamy też, że bot już się przedstawił danej osobie. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
+  <p>Treść robocza zgłoszenia jest przechowywana tymczasowo w pamięci podręcznej maksymalnie przez 2 godziny (lub do momentu publikacji zaplanowanego posta), po czym jest automatycznie i trwale usuwana. Techniczne identyfikatory wiadomości, bez ich treści, przechowujemy do 48 godzin, aby nie opublikować tego samego zgłoszenia dwa razy. Przez 24 godziny pamiętamy też, że bot już się przedstawił danej osobie. Wiadomości z ostatnich 2 godzin może zobaczyć moderator strony w zabezpieczonym hasłem panelu i na nie odpowiedzieć. Opublikowane posty nie zawierają danych osobowych nadawcy.</p>
   <p>W celu wcześniejszego usunięcia danych lub w innych sprawach związanych z prywatnością skontaktuj się z administratorem: <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
   <div lang="en">
     <h2>Privacy policy in English</h2>
     <p>Messages and photos sent in Messenger to the Page <strong>Spotted Lidzbark Warmiński i okolice</strong> are processed automatically, only to moderate and publish anonymous submissions on the Page.</p>
     <p>The data controller is <strong>Olsen Solutions Tomasz Rozwadowski</strong> (Poland). We use <strong>Google LLC</strong> (Gemini API) to moderate text and photos and prepare replies, and <strong>Railway Corp.</strong> to host the application and its temporary storage (Redis). Messages are sent through Messenger and posts are published on Facebook, which are Meta services.</p>
-    <p>Draft submissions are kept for up to 2 hours, or until a scheduled post is published, and are then deleted automatically. Technical message identifiers, without message content, are kept for up to 48 hours to prevent duplicate posts. For 24 hours we also remember that the bot has introduced itself to a given person. Published posts do not contain the sender's personal data.</p>
+    <p>Draft submissions are kept for up to 2 hours, or until a scheduled post is published, and are then deleted automatically. Technical message identifiers, without message content, are kept for up to 48 hours to prevent duplicate posts. For 24 hours we also remember that the bot has introduced itself to a given person. Messages from the last 2 hours can be seen and answered by the Page's moderator in a password-protected panel. Published posts do not contain the sender's personal data.</p>
     <p>To have your data deleted earlier, or for other privacy questions, contact <a href="mailto:spotted.lidzbarkw@gmail.com">spotted.lidzbarkw@gmail.com</a>.</p>
   </div>
 </body>
