@@ -14,7 +14,7 @@ import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 
 from panel import MIN_PASSWORD_LENGTH, create_panel_router, record_activity
@@ -37,6 +37,10 @@ WARSAW_TZ = ZoneInfo("Europe/Warsaw")
 CONTACT_EMAIL = "spotted.lidzbarkw@gmail.com"
 SESSION_TTL_SECONDS = 7200  # 2 godziny — po tym czasie niedokończony szkic wygasa
 PROCESSED_TTL_SECONDS = 172800  # 48 godzin — tak długo pamiętamy ID obsłużonych wiadomości
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_RETRY_DELAYS = (1.0, 2.0, 4.0)  # przerwy w sekundach przed kolejnymi próbami
+GEMINI_TIMEOUT_MS = 20000
 
 INTRO_TTL_SECONDS = 86400  # 24 godziny — po tym czasie bot przedstawia się ponownie
 
@@ -373,6 +377,35 @@ async def download_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
     return None
 
 
+async def ask_gemini(contents: list, now_warsaw: datetime) -> BotDecision:
+    """Pyta Gemini o decyzję, ponawiając próbę przy chwilowym błędzie lub uszkodzonej odpowiedzi."""
+    for attempt in range(len(GEMINI_RETRY_DELAYS) + 1):
+        try:
+            response = await ai_client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=build_system_prompt(now_warsaw),
+                    response_mime_type="application/json",
+                    response_schema=BotDecision,
+                    temperature=0.1,
+                    http_options=types.HttpOptions(
+                        timeout=GEMINI_TIMEOUT_MS,
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+            return BotDecision.model_validate_json(response.text or "")
+        except Exception as exc:
+            print(f"GEMINI API ERROR (attempt {attempt + 1}):", type(exc).__name__, exc)
+            # Błędny klucz lub zapytanie nie naprawi się samo; limit (429) i timeout (408) mogą
+            permanent = isinstance(exc, errors.ClientError) and exc.code not in (408, 429)
+            if permanent or attempt == len(GEMINI_RETRY_DELAYS):
+                raise
+        await asyncio.sleep(GEMINI_RETRY_DELAYS[attempt])
+    raise RuntimeError("unreachable")
+
+
 # === ZAPLANOWANE POSTY UŻYTKOWNIKA ===
 async def load_scheduled_posts(user_id: str) -> list[dict]:
     """Zwraca posty użytkownika, które jeszcze czekają na publikację."""
@@ -501,19 +534,8 @@ async def process_user_turn(user_id: str, user_text: str, new_image_urls: list[s
         contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
     try:
-        response = await ai_client.aio.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=build_system_prompt(now_warsaw),
-                response_mime_type="application/json",
-                response_schema=BotDecision,
-                temperature=0.1,
-            ),
-        )
-        decision = BotDecision.model_validate_json(response.text)
-    except Exception as exc:
-        print("GEMINI API ERROR:", exc)
+        decision = await ask_gemini(contents, now_warsaw)
+    except Exception:
         await send_fb_message(
             user_id,
             "Chwilowy problem z analizą wiadomości. Spróbuj wysłać ją ponownie za chwilę.",
